@@ -155,6 +155,10 @@ function skinFor(code){
   const i=codes.indexOf(code);
   return SKINS[i>=0?i:0];
 }
+// Firebase RTDB silently turns purely-numeric keys into array indices,
+// which breaks Object.entries()/length assumptions all over this file.
+// Our codes are 6-digit numbers, so always store them under a "p"-prefixed key.
+function pid(code){ return "p"+code; }
 function applySkin(el,code){
   const s=skinFor(code);
   const head=el.querySelector(".head"), torso=el.querySelector(".torso");
@@ -211,16 +215,17 @@ function msg(t){
 
 async function db(path,method="GET",body=null){
   try{
-    const r=await fetch(DB+"/"+path+".json",{
+    const r=await fetch(DB+"/"+path+".json?t="+Date.now(),{
       method,
+      cache:"no-store",
       headers:{"Content-Type":"application/json"},
       body:body?JSON.stringify(body):null
     });
-    if(!r.ok) return null;
-    return r.json();
+    if(!r.ok) return undefined; // real failure
+    return r.json(); // may legitimately be null if the node is empty
   }catch(e){
     console.error("DB error:",e);
-    return null;
+    return undefined; // real failure
   }
 }
 
@@ -233,14 +238,21 @@ async function login(){
   }
 
   document.getElementById("error").textContent="جاري الاتصال...";
-  const players=await db("rooms/main/players");
+  const raw=await db("rooms/main/players");
 
-  if(players===null){
+  if(raw===undefined){
     document.getElementById("error").textContent="تعذر الاتصال بالسيرفر — تأكد من الإنترنت أو افتح اللعبة من رابط استضافة وليس ملفًا محليًا";
     return;
   }
+  const players=raw||{}; // null means the node is simply empty — nobody online
 
-  if(!players[c] && Object.keys(players).length>=5){
+  // a player who closed the tab / locked the phone without a clean exit
+  // shouldn't keep occupying their slot forever — anything not updated in
+  // the last 12s is treated as gone and ignored for the capacity check
+  const isFresh=d=>d && d.time && (Date.now()-d.time<12000);
+  const activeKeys=Object.keys(players).filter(k=>isFresh(players[k]));
+
+  if(!activeKeys.includes(pid(c)) && activeKeys.length>=5){
     document.getElementById("error").textContent="الغرفة ممتلئة";
     return;
   }
@@ -256,7 +268,8 @@ async function login(){
 }
 
 async function updateOnline(){
-  await db("rooms/main/players/"+myCode,"PUT",{
+  await db("rooms/main/players/"+pid(myCode),"PUT",{
+    code:myCode,
     x:Math.round(p.x),y:Math.round(p.y),
     hp,weapon:weapon||null,facing,online:true,
     time:Date.now()
@@ -264,20 +277,25 @@ async function updateOnline(){
 }
 
 async function removeOnline(){
-  if(myCode) await db("rooms/main/players/"+myCode,"DELETE");
+  if(myCode) await db("rooms/main/players/"+pid(myCode),"DELETE");
 }
 window.addEventListener("beforeunload",removeOnline);
 
 async function pollPlayers(){
   const raw=await db("rooms/main/players");
-  document.getElementById("connDot").classList.toggle("ok",raw!==null);
+  document.getElementById("connDot").classList.toggle("ok",raw!==undefined);
   const all=raw||{};
-  document.getElementById("count").textContent=Object.keys(all).length;
+  const myKey=pid(myCode);
+  const isFresh=d=>d && d.time && (Date.now()-d.time<12000);
+  const activeEntries=Object.entries(all).filter(([key,d])=>key===myKey||isFresh(d));
+
+  document.getElementById("count").textContent=activeEntries.length;
   document.querySelectorAll(".other").forEach(x=>x.remove());
   othersData={};
 
-  Object.entries(all).forEach(([code,d])=>{
-    if(code===myCode)return;
+  activeEntries.forEach(([key,d])=>{
+    if(key===myKey)return;
+    const code=d.code||key;
     othersData[code]=d;
     const el=document.createElement("div");
     el.className="other"+(d.facing==="left"?" face-left":"");
@@ -291,12 +309,17 @@ async function pollPlayers(){
     applySkin(el,code);
   });
 
+  // quietly clean out any ghost entries so slots free up for real players
+  Object.entries(all).forEach(([key,d])=>{
+    if(key!==myKey && !isFresh(d)) db("rooms/main/players/"+key,"DELETE");
+  });
+
   // check if someone hit us
-  const myHits=await db("rooms/main/hits/"+myCode);
+  const myHits=await db("rooms/main/hits/"+pid(myCode));
   if(myHits){
     Object.entries(myHits).forEach(([hitId,h])=>{
       hp=Math.max(0,hp-(h.dmg||10));
-      db("rooms/main/hits/"+myCode+"/"+hitId,"DELETE");
+      db("rooms/main/hits/"+pid(myCode)+"/"+hitId,"DELETE");
       registerDamage();
     });
     document.getElementById("hp").textContent=hp;
@@ -374,7 +397,7 @@ function attack(){
     const inFront=facing==="right"? dx>0 : dx<0;
     if(inFront && Math.abs(dx)<75 && Math.abs(dy)<50){
       hitSomeone=true;
-      db("rooms/main/hits/"+code+"/"+Date.now(),"PUT",{from:myCode,dmg:12});
+      db("rooms/main/hits/"+pid(code)+"/"+Date.now(),"PUT",{from:myCode,dmg:12});
     }
   });
 
